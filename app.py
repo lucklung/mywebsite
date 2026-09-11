@@ -1,7 +1,7 @@
-from flask import Flask, render_template, request
+import logging
+
+from flask import Flask, jsonify, render_template, request
 from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
-from werkzeug.middleware.proxy_fix import ProxyFix
 from google import genai
 from google.genai import types
 import json
@@ -11,12 +11,38 @@ from dotenv import load_dotenv
 app = Flask(__name__)
 load_dotenv()
 
-# On Render the app runs behind a single reverse proxy that puts the real
-# visitor IP in the X-Forwarded-For header. Without this, get_remote_address()
-# returns the proxy's IP and every visitor shares one rate-limit bucket.
-# x_for=1 trusts exactly one proxy hop (the rightmost XFF entry, which Render
-# sets itself and a client cannot spoof).
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+# Send flask-limiter's own diagnostics (which key was used, "rate limit
+# exceeded", "Skipping limit ... empty value") to the logs Render captures.
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("flask-limiter").setLevel(logging.INFO)
+
+
+def client_ip() -> str:
+    """Best-effort real visitor IP for rate limiting.
+
+    On Render the app sits behind Render's router (and Cloudflare), so
+    request.remote_addr is a proxy address that is shared by — or rotates
+    between — all visitors, which makes a naive per-IP limit useless.
+
+    Resolution order:
+      1. CF-Connecting-IP  — single clean client IP, set by Cloudflare and
+         not spoofable by the client.
+      2. X-Forwarded-For   — leftmost entry is the original client (Render
+         appends proxy hops to the right).
+      3. request.remote_addr — local dev / direct connections.
+    """
+    cf = request.headers.get("CF-Connecting-IP", "").strip()
+    if cf:
+        return cf
+
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+
+    return request.remote_addr or "127.0.0.1"
+
 
 # Load API key from environment variable
 api_key = os.environ.get("API_KEY")
@@ -38,7 +64,7 @@ client = genai.Client(api_key=api_key)
 AI_MIRROR_DAILY_LIMIT = "5 per day"
 
 limiter = Limiter(
-    key_func=get_remote_address,
+    key_func=client_ip,
     app=app,
     default_limits=[],
 )
@@ -115,6 +141,19 @@ def ambassador():
 def aimirror():
     return render_template('aimirror.html', scores=AI_MIRROR_PLACEHOLDER_SCORES)
 
+@app.route('/debug/ip')
+def debug_ip():
+    """TEMPORARY: shows how the server sees the visitor's IP so the AI Mirror
+    rate limit can be verified. Safe to delete once the limit is confirmed."""
+    return jsonify({
+        "rate_limit_key (client_ip)": client_ip(),
+        "request.remote_addr": request.remote_addr,
+        "CF-Connecting-IP": request.headers.get("CF-Connecting-IP"),
+        "X-Forwarded-For": request.headers.get("X-Forwarded-For"),
+        "X-Real-IP": request.headers.get("X-Real-IP"),
+        "True-Client-IP": request.headers.get("True-Client-IP"),
+    })
+
 @app.route('/evaluate', methods=['POST'])
 @limiter.limit(
     AI_MIRROR_DAILY_LIMIT,
@@ -124,6 +163,7 @@ def aimirror():
     deduct_when=lambda response: response.status_code == 200,
 )
 def evaluate():
+    app.logger.info("AI Mirror /evaluate hit — rate limit key: %s", client_ip())
     prompt = request.form.get('prompt', '').strip()
     if not prompt:
         return render_template(
