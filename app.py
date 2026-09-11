@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from werkzeug.middleware.proxy_fix import ProxyFix
 from google import genai
 from google.genai import types
 import json
@@ -9,6 +10,13 @@ from dotenv import load_dotenv
 
 app = Flask(__name__)
 load_dotenv()
+
+# On Render the app runs behind a single reverse proxy that puts the real
+# visitor IP in the X-Forwarded-For header. Without this, get_remote_address()
+# returns the proxy's IP and every visitor shares one rate-limit bucket.
+# x_for=1 trusts exactly one proxy hop (the rightmost XFF entry, which Render
+# sets itself and a client cannot spoof).
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # Load API key from environment variable
 api_key = os.environ.get("API_KEY")
@@ -19,12 +27,16 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-# Caps how many times a single visitor can call the Gemini-backed AI Mirror
-# endpoint. Visitors are identified by IP address (there's no login system),
-# so everyone behind the same IP (e.g. a school network) shares one daily
-# allowance. Storage is in-memory, which is only correct for a single worker
-# process (see Procfile) — scaling to multiple gunicorn workers would need a
-# shared store (e.g. Redis) passed via storage_uri instead.
+# Caps how many prompt analyses a single visitor can run per day. Visitors are
+# identified by IP address (there's no login system), so everyone behind the
+# same IP (e.g. a school network) shares one daily allowance.
+#
+# Storage is in-memory: it is only correct for a single worker process (see the
+# --workers 1 flag in Procfile) and the counts reset whenever the process
+# restarts (every deploy, and after Render's free tier spins the service down
+# on idle). For a hard, restart-proof cap, point storage_uri at Redis instead.
+AI_MIRROR_DAILY_LIMIT = "5 per day"
+
 limiter = Limiter(
     key_func=get_remote_address,
     app=app,
@@ -104,7 +116,13 @@ def aimirror():
     return render_template('aimirror.html', scores=AI_MIRROR_PLACEHOLDER_SCORES)
 
 @app.route('/evaluate', methods=['POST'])
-@limiter.limit("5 per day")
+@limiter.limit(
+    AI_MIRROR_DAILY_LIMIT,
+    # Only count a request against the visitor's allowance when it produced a
+    # real analysis, so an empty submission or a Gemini outage doesn't burn one
+    # of their 5.
+    deduct_when=lambda response: response.status_code == 200,
+)
 def evaluate():
     prompt = request.form.get('prompt', '').strip()
     if not prompt:
@@ -112,7 +130,7 @@ def evaluate():
             'aimirror.html',
             message='Please enter a prompt to analyze.',
             scores=AI_MIRROR_PLACEHOLDER_SCORES,
-        )
+        ), 400
 
     try:
         response = client.models.generate_content(
@@ -172,7 +190,7 @@ def evaluate():
         message = 'Not able to process request. Try again.'
         return render_template(
             'aimirror.html', message=message, scores=AI_MIRROR_PLACEHOLDER_SCORES
-        )
+        ), 503
 
 if __name__ == "__main__":
     app.run(debug=True)
