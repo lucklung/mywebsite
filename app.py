@@ -61,7 +61,7 @@ client = genai.Client(api_key=api_key)
 # --workers 1 flag in Procfile) and the counts reset whenever the process
 # restarts (every deploy, and after Render's free tier spins the service down
 # on idle). For a hard, restart-proof cap, point storage_uri at Redis instead.
-AI_MIRROR_DAILY_LIMIT = "5 per day"
+AI_MIRROR_DAILY_LIMIT = "10 per day"
 
 limiter = Limiter(
     key_func=client_ip,
@@ -82,7 +82,7 @@ AI_MIRROR_PLACEHOLDER_SCORES = {
 @app.errorhandler(429)
 def ai_mirror_rate_limited(e):
     message = (
-        "You've reached today's limit of 5 AI Mirror analyses from this "
+        "You've reached today's limit of 10 AI Mirror analyses from this "
         "network. Please try again tomorrow."
     )
     return render_template(
